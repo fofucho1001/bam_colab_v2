@@ -1,0 +1,196 @@
+"""Public read page: browse, filter, plot and download any table or view."""
+from __future__ import annotations
+
+import datetime as dt
+import os
+
+import pandas as pd
+import plotly.express as px
+import sqlalchemy as sa
+import streamlit as st
+
+from lib.db import column_kind, list_relations, make_engine, reflect
+
+ROW_LIMIT = int(os.environ.get("READ_ROW_LIMIT", 50000))
+
+
+@st.cache_resource
+def engine():
+    return make_engine("reader")
+
+
+@st.cache_data(ttl=600)
+def relations():
+    return list_relations(engine())
+
+
+@st.cache_resource(ttl=600)
+def table(name: str) -> sa.Table:
+    return reflect(engine(), name)
+
+
+@st.cache_data(ttl=300)
+def col_range(name: str, col: str):
+    c = table(name).c[col]
+    with engine().connect() as conn:
+        return conn.execute(sa.select(sa.func.min(c), sa.func.max(c))).one()
+
+
+@st.cache_data(ttl=300)
+def distinct_values(name: str, col: str, cap: int = 200):
+    c = table(name).c[col]
+    with engine().connect() as conn:
+        vals = conn.execute(sa.select(c).distinct().where(c.is_not(None))
+                            .order_by(c).limit(cap + 1)).scalars().all()
+    return vals if len(vals) <= cap else None  # None => too many, use free text
+
+
+def where_clauses(name: str, filters: tuple) -> list:
+    t, out = table(name), []
+    for col, op, val in filters:
+        c = t.c[col]
+        if op == "between":
+            out.append(c.between(*val))
+        elif op == "in":
+            out.append(c.in_(val))
+        elif op == "contains":
+            out.append(sa.cast(c, sa.Text).ilike(f"%{val}%"))
+    return out
+
+
+@st.cache_data(ttl=300, show_spinner="Querying database…")
+def query(name: str, filters: tuple, limit: int) -> tuple[pd.DataFrame, int]:
+    t, conds = table(name), where_clauses(name, filters)
+    with engine().connect() as conn:
+        total = conn.execute(sa.select(sa.func.count()).select_from(t).where(*conds)).scalar_one()
+        df = pd.read_sql(sa.select(t).where(*conds).limit(limit), conn)
+    return df, total
+
+
+def filter_widgets(name: str) -> tuple:
+    t = table(name)
+    chosen = st.multiselect("Filter on columns", t.c.keys(), key=f"fcols_{name}")
+    filters = []
+    for col in chosen:
+        kind = column_kind(t.c[col])
+        key = f"f_{name}_{col}"
+        if kind in ("integer", "number"):
+            lo, hi = col_range(name, col)
+            if lo is None or lo == hi:
+                st.caption(f"`{col}`: single value, no filter needed")
+                continue
+            cast = int if kind == "integer" else float
+            sel = st.slider(col, cast(lo), cast(hi), (cast(lo), cast(hi)), key=key)
+            filters.append((col, "between", sel))
+        elif kind in ("datetime", "date"):
+            lo, hi = col_range(name, col)
+            if lo is None:
+                continue
+            d0, d1 = (v.date() if isinstance(v, dt.datetime) else v for v in (lo, hi))
+            sel = st.date_input(col, (d0, d1), min_value=d0, max_value=d1, key=key)
+            if isinstance(sel, (tuple, list)) and len(sel) == 2:
+                if kind == "date":
+                    filters.append((col, "between", tuple(sel)))
+                    continue
+                tz = getattr(lo, "tzinfo", None)
+                start = dt.datetime.combine(sel[0], dt.time.min, tzinfo=tz)
+                end = dt.datetime.combine(sel[1], dt.time.max, tzinfo=tz)
+                filters.append((col, "between", (start, end)))
+        else:
+            vals = distinct_values(name, col)
+            if vals is not None:
+                sel = st.multiselect(col, vals, key=key)
+                if sel:
+                    filters.append((col, "in", tuple(sel)))
+            else:
+                txt = st.text_input(f"{col} contains", key=key)
+                if txt:
+                    filters.append((col, "contains", txt))
+    return tuple(filters)
+
+
+def plot_tab(df: pd.DataFrame):
+    if df.empty:
+        st.info("No data to plot.")
+        return
+    numeric = df.select_dtypes("number").columns.tolist()
+    others = [c for c in df.columns if c not in numeric]
+    c1, c2, c3, c4, c5 = st.columns(5)
+    kind = c1.selectbox("Chart", ["Line", "Scatter", "Bar", "Histogram", "Box"])
+    x = c2.selectbox("X axis", df.columns, index=0)
+    if kind == "Histogram":
+        y = None
+    else:
+        y = c3.multiselect("Y axis", numeric, default=numeric[-1:] if numeric else [])
+    groupable = [c for c in others if c != x and 1 < df[c].nunique() <= 20]
+    color_opts = [None] + others
+    color = c4.selectbox("Colour by", color_opts,
+                         index=color_opts.index(groupable[0]) if groupable else 0)
+    # skip columns that are 1:1 with the colour column (e.g. station vs station_name)
+    facet_opts = [None] + [c for c in groupable if c != color and
+                           (not color or df.groupby(color)[c].nunique().max() > 1)]
+    # default: split mixed long-format data (e.g. a 'variable' column) into panels
+    facet = c5.selectbox("Panels by", facet_opts, index=1 if len(facet_opts) > 1 else 0)
+    if kind != "Histogram" and not y:
+        st.info("Pick at least one numeric column for the Y axis.")
+        return
+    if kind == "Line" and len(y) > 1 and color:
+        st.warning("With several Y columns, 'Colour by' is ignored.")
+        color = None
+    data = df.sort_values(x)
+    fn = {"Line": px.line, "Scatter": px.scatter, "Bar": px.bar,
+          "Histogram": px.histogram, "Box": px.box}[kind]
+    kwargs = dict(x=x, color=color) if kind == "Histogram" else dict(x=x, y=y, color=color)
+    if facet:
+        kwargs |= dict(facet_row=facet, facet_row_spacing=0.06)
+    fig = fn(data, **kwargs)
+    if facet:
+        fig.update_yaxes(matches=None)  # independent scales per panel
+    n_panels = data[facet].nunique() if facet else 1
+    fig.update_layout(height=max(550, 300 * n_panels), legend_title_text=color or "")
+    st.plotly_chart(fig, use_container_width=True)
+
+
+# ---------------------------------------------------------------- page
+st.title(os.environ.get("APP_TITLE", "EOSC Data Portal"))
+
+rels = relations()
+if not rels:
+    st.warning("The database has no tables yet.")
+    st.stop()
+
+labels = {r.name: f"{r.name}  ({r.kind})" for r in rels}
+with st.sidebar:
+    name = st.selectbox("Dataset", list(labels), format_func=labels.get)
+    rel = next(r for r in rels if r.name == name)
+    if rel.comment:
+        st.caption(rel.comment)
+    limit = st.number_input("Max rows", 100, ROW_LIMIT, min(10000, ROW_LIMIT), step=1000)
+
+with st.expander("Filters", expanded=False, icon=":material/filter_alt:"):
+    filters = filter_widgets(name)
+
+df, total = query(name, filters, int(limit))
+st.caption(f"Showing **{len(df):,}** of **{total:,}** matching rows")
+
+tab_table, tab_plot, tab_map, tab_schema = st.tabs(["Table", "Plot", "Map", "Columns"])
+with tab_table:
+    st.dataframe(df, use_container_width=True, hide_index=True, height=520)
+    c1, c2 = st.columns(2)
+    c1.download_button("Download CSV", df.to_csv(index=False).encode(), f"{name}.csv",
+                       "text/csv", icon=":material/download:")
+    c2.download_button("Download JSON", df.to_json(orient="records", date_format="iso"),
+                       f"{name}.json", "application/json", icon=":material/download:")
+with tab_plot:
+    plot_tab(df)
+with tab_map:
+    lat = next((c for c in df.columns if c.lower() in ("lat", "latitude")), None)
+    lon = next((c for c in df.columns if c.lower() in ("lon", "lng", "longitude")), None)
+    if lat and lon:
+        st.map(df.dropna(subset=[lat, lon]), latitude=lat, longitude=lon)
+    else:
+        st.info("This dataset has no latitude/longitude columns.")
+with tab_schema:
+    st.dataframe(pd.DataFrame([{"column": c.name, "type": str(c.type), "nullable": c.nullable,
+                                "description": c.comment or ""} for c in table(name).c]),
+                 hide_index=True, use_container_width=True)

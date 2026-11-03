@@ -1,0 +1,8 @@
+streamlit==1.50.0
+Authlib==1.6.5          # required by st.login (OIDC)
+SQLAlchemy==2.0.43
+psycopg[binary]==3.2.10
+pandas==2.3.3
+plotly==6.3.0
+openpyxl==3.1.5         # Excel uploads
+bcrypt==4.3.0           # password auth mode

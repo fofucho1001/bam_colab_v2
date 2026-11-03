@@ -1,0 +1,12 @@
+[server]
+address = "0.0.0.0"
+port = 8501
+headless = true
+enableXsrfProtection = true
+maxUploadSize = 200          # MB, for CSV/Excel uploads on the write page
+
+[browser]
+gatherUsageStats = false
+
+[client]
+toolbarMode = "viewer"       # hide developer menu from public visitors

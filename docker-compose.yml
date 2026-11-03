@@ -1,0 +1,87 @@
+# EOSC data portal: PostgreSQL + Streamlit + Caddy (HTTPS reverse proxy)
+#
+#   Internet ──443──> proxy (Caddy, auto TLS) ──> app (Streamlit :8501) ──> db (PostgreSQL)
+#
+# Only the proxy publishes ports. The database lives on an internal network.
+
+name: eosc-data-portal
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      # Passwords for the two least-privilege roles created by db/init/02-roles.sh
+      APP_READER_PASSWORD: ${APP_READER_PASSWORD}
+      APP_WRITER_PASSWORD: ${APP_WRITER_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # Executed in alphabetical order ONLY when the data volume is empty (first start).
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    # Uncomment to let admins run Python scripts from their own machine through
+    # an SSH tunnel (ssh -L 5432:127.0.0.1:5432 user@vm). Never bind to 0.0.0.0.
+    # ports:
+    #   - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks: [backend]
+
+  app:
+    build: ./app
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_NAME: ${POSTGRES_DB}
+      DB_SCHEMA: ${DB_SCHEMA:-public}
+      APP_READER_PASSWORD: ${APP_READER_PASSWORD}
+      APP_WRITER_PASSWORD: ${APP_WRITER_PASSWORD}
+      APP_TITLE: ${APP_TITLE:-EOSC Data Portal}
+      READ_ROW_LIMIT: ${READ_ROW_LIMIT:-50000}
+      # --- authentication for the write page ---
+      AUTH_MODE: ${AUTH_MODE:-oidc}
+      PUBLIC_URL: ${PUBLIC_URL}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
+      OIDC_METADATA_URL: ${OIDC_METADATA_URL:-}
+      OIDC_COOKIE_SECRET: ${OIDC_COOKIE_SECRET:-}
+      ADMIN_EMAILS: ${ADMIN_EMAILS:-}
+      ADMIN_ENTITLEMENTS: ${ADMIN_ENTITLEMENTS:-}
+      ADMIN_USERS: ${ADMIN_USERS:-}
+    expose:
+      - "8501"
+    networks: [backend, frontend]
+
+  proxy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on: [app]
+    environment:
+      DOMAIN: ${DOMAIN}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./proxy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks: [frontend]
+
+networks:
+  backend:
+    internal: true   # no route to the outside world
+  frontend: {}
+
+volumes:
+  pgdata: {}
+  caddy_data: {}
+  caddy_config: {}
