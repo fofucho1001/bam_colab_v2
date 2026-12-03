@@ -13,7 +13,7 @@ import sqlalchemy as sa
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from lib.db import make_engine  # noqa: E402
-from lib.ingest import ValidationError, insert_dataframe  # noqa: E402
+from lib.ingest import ValidationError, insert_dataframe, read_csv_bytes  # noqa: E402
 
 
 def load(path: pathlib.Path) -> pd.DataFrame:
@@ -21,7 +21,7 @@ def load(path: pathlib.Path) -> pd.DataFrame:
         return pd.read_excel(path)
     if path.suffix == ".json":
         return pd.read_json(path)
-    return pd.read_csv(path, sep=None, engine="python")
+    return read_csv_bytes(path.read_bytes())
 
 
 def main():

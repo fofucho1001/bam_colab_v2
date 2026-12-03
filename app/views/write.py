@@ -4,12 +4,14 @@ from __future__ import annotations
 import io
 
 import pandas as pd
+import plotly.express as px
 import sqlalchemy as sa
 import streamlit as st
 
 from lib.auth import require_admin
+from lib.cv_upload import insert_cv_file, name_was_uploaded, parse_cv_file
 from lib.db import column_kind, has_default, is_required, list_relations, make_engine, reflect
-from lib.ingest import ValidationError, insert_dataframe, validate
+from lib.ingest import ValidationError, insert_dataframe, read_csv_bytes, validate
 
 st.title("Add data")
 actor = require_admin()          # everything below is only reached by admins
@@ -58,6 +60,46 @@ def do_insert(name, df, method, on_conflict):
                    + (f"; skipped {skipped} duplicate(s)." if skipped else "."))
 
 
+def cv_file_upload():
+    st.write("Upload one file with two columns, **potential (V)** and **current (A)**, in the "
+             "order measured. `data_file_id` and `point_index` are filled in automatically.")
+    f = st.file_uploader("CV file", type=["csv", "txt", "dat", "tsv"], key="cv_file")
+    if not f:
+        return
+    done = st.session_state.setdefault("cv_done", {})  # blocks inserting one upload twice
+    if f.file_id in done:
+        st.success(done[f.file_id])
+        return
+    raw = f.getvalue()
+    try:
+        points = parse_cv_file(raw)
+    except ValidationError as e:
+        st.error(f"The file cannot be imported:\n\n{e}")
+        return
+
+    st.write(f"Preview: **{len(points):,}** points, {points.x.min():g} to {points.x.max():g} V")
+    fig = px.line(points, x="x", y="y", hover_data=["point_index"],
+                  labels={"x": "Potential (V)", "y": "Current (A)"})
+    fig.update_yaxes(exponentformat="SI")
+    st.plotly_chart(fig, use_container_width=True)
+    st.dataframe(points.head(10), hide_index=True)
+
+    if name_was_uploaded(engine(), f.name):
+        st.warning(f"A file named `{f.name}` was uploaded before. "
+                   "Check that you are not uploading it twice.")
+
+    if st.button("Insert CV file", type="primary"):
+        try:
+            file_id = insert_cv_file(engine(), points, actor=actor, filename=f.name)
+        except sa.exc.DBAPIError as e:
+            st.error(f"The database rejected the data; nothing was inserted.\n\n`{e.orig}`")
+        else:
+            st.cache_data.clear()
+            done[f.file_id] = (f"Inserted {len(points):,} points from `{f.name}` as "
+                               f"**data_file_id {file_id}**. Use this ID in `measurements`.")
+            st.rerun()
+
+
 tables = [r for r in list_relations(engine(), include_views=False)]
 with st.sidebar:
     name = st.selectbox("Target table", [r.name for r in tables])
@@ -65,8 +107,11 @@ t = reflect(engine(), name)
 req = [c.name for c in t.c if is_required(c)]
 st.caption(f"Table `{name}` — required columns: {', '.join(f'`{c}`' for c in req) or 'none'}")
 
-tab_manual, tab_upload, tab_script, tab_log = st.tabs(
-    ["Manual entry", "Upload file", "Python script", "Activity log"])
+tab_manual, tab_upload, tab_cv, tab_script, tab_log = st.tabs(
+    ["Manual entry", "Upload file", "CV file (V, A)", "Python script", "Activity log"])
+
+with tab_cv:
+    cv_file_upload()
 
 with tab_manual:
     st.write("Type or paste rows (Ctrl+V from a spreadsheet works). Add rows with **+**.")
@@ -87,7 +132,7 @@ with tab_upload:
         elif f.name.endswith(".json"):
             df = pd.read_json(io.BytesIO(raw))
         else:
-            df = pd.read_csv(io.BytesIO(raw), sep=None, engine="python")  # sniff delimiter
+            df = read_csv_bytes(raw)
         st.write(f"Preview ({len(df):,} rows):")
         st.dataframe(df.head(50), use_container_width=True, hide_index=True)
         problems = validate(t, df)
@@ -107,12 +152,30 @@ docker compose cp mydata.csv app:/tmp/mydata.csv
 docker compose exec app python scripts/ingest.py {name} /tmp/mydata.csv --actor "$USER"
 ```
 
-**From your own Python code**, either inside the container (`docker compose exec app python`)
-or on your laptop through an SSH tunnel (`ssh -L 5432:127.0.0.1:5432 user@vm`, after enabling
-the commented `ports:` entry for `db` in `docker-compose.yml`):
+**Two-column CV files (V, A)** get their `data_file_id` and `point_index` automatically:
+```bash
+docker compose cp run1.csv app:/tmp/run1.csv
+docker compose exec app python scripts/ingest_cv.py /tmp/run1.csv --actor "$USER"
+```
+
+**From your own computer**, over HTTPS with the same administrator login, using `client/portal_client.py`
+from the project (standard library only; the database is never opened to the internet):
+```bash
+export PORTAL_URL=https://<domain>  PORTAL_USER=alice     # you are asked for the password
+python client/portal_client.py cv data/*.csv                 # two-column (V, A) files
+python client/portal_client.py table {name} rows.csv         # rows of a table
+```
+```python
+from portal_client import Portal
+portal = Portal("https://<domain>", user="alice", password="...")
+portal.upload_cv_file("run1.csv")                            # -> {{"data_file_id": 7, ...}}
+portal.insert_rows("{name}", df, on_conflict="skip")         # a DataFrame, list of dicts or CSV path
+```
+
+**On the VM, from Python code** (`docker compose exec app python`):
 ```python
 import pandas as pd
-from lib.db import make_engine          # export APP_WRITER_PASSWORD, DB_HOST, DB_NAME
+from lib.db import make_engine
 from lib.ingest import insert_dataframe
 
 df = pd.DataFrame(...)                   # columns = table columns

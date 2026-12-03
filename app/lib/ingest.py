@@ -1,6 +1,8 @@
 """Validated, audited inserts. Shared by the write page and scripts/ingest.py."""
 from __future__ import annotations
 
+import csv
+import io
 import json
 from collections import defaultdict
 from typing import Literal
@@ -17,6 +19,19 @@ OnConflict = Literal["error", "skip"]
 
 class ValidationError(ValueError):
     pass
+
+
+def read_csv_bytes(raw: bytes) -> pd.DataFrame:
+    """CSV with a comma, semicolon, tab or '|' separator (detected from the first lines).
+
+    pandas' own sniffing (sep=None) can pick a letter as separator for one-column files.
+    """
+    head = raw[:4096].decode("utf-8-sig", errors="replace")
+    try:
+        sep = csv.Sniffer().sniff(head, delimiters=",;\t|").delimiter
+    except csv.Error:
+        sep = ","
+    return pd.read_csv(io.BytesIO(raw), sep=sep, encoding="utf-8-sig")
 
 
 def validate(table: sa.Table, df: pd.DataFrame) -> list[str]:

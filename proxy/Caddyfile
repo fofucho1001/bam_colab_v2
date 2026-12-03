@@ -8,6 +8,16 @@
 		-Server
 	}
 
-	# Streamlit needs websockets; Caddy proxies them transparently.
-	reverse_proxy app:8501
+	# HTTPS API for data-loading scripts (same upload limit as the API itself)
+	handle /api/* {
+		request_body {
+			max_size 60MB
+		}
+		reverse_proxy api:8000
+	}
+
+	# Everything else is the Streamlit app, which needs websockets; Caddy proxies them transparently.
+	handle {
+		reverse_proxy app:8501
+	}
 }

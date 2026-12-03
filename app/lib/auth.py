@@ -10,12 +10,9 @@ from __future__ import annotations
 import os
 import time
 
-import bcrypt
 import streamlit as st
 
-
-def _csv_env(name: str) -> set[str]:
-    return {x.strip() for x in os.environ.get(name, "").split(",") if x.strip()}
+from lib.authz import admin_users, oidc_allowed, password_ok
 
 
 def _oidc() -> str:
@@ -25,10 +22,8 @@ def _oidc() -> str:
         st.stop()
 
     email = (st.user.get("email") or "").lower()
-    ent = st.user.get("eduperson_entitlement") or []
-    ent = {ent} if isinstance(ent, str) else set(ent)
-    admins = {e.lower() for e in _csv_env("ADMIN_EMAILS")}
-    allowed = (email and email in admins) or bool(ent & _csv_env("ADMIN_ENTITLEMENTS"))
+    allowed = oidc_allowed(email, st.user.get("eduperson_entitlement"),
+                           st.user.get("email_verified"))
 
     with st.sidebar:
         st.caption(f"Signed in as **{st.user.get('name') or email or st.user.get('sub')}**")
@@ -49,14 +44,13 @@ def _password() -> str:
                 st.rerun()
         return user
 
-    users = dict(u.split(":", 1) for u in _csv_env("ADMIN_USERS"))
+    users = admin_users()
     with st.form("login"):
         st.subheader("Administrator sign-in")
         name = st.text_input("Username")
         pw = st.text_input("Password", type="password")
         if st.form_submit_button("Sign in", type="primary"):
-            h = users.get(name)
-            if h and bcrypt.checkpw(pw.encode(), h.encode()):
+            if password_ok(users, name, pw):
                 st.session_state["auth_user"] = name
                 st.rerun()
             time.sleep(1.5)  # slow down brute force

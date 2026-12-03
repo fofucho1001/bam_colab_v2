@@ -1,5 +1,36 @@
+# ---- Secrets and local configuration (never commit) ----
 .env
-__pycache__/
-*.pyc
+.env.*
+!.env.example
 app/.streamlit/secrets.toml
+**/secrets.toml
+docker-compose.override.yml
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ---- Database backups and data exports ----
+# (db/init/*.sql is the schema and stays tracked; only dumps are ignored)
+*.dump
+*.sql.gz
+backup_*
+*.csv.bak
+
+# ---- Archives ----
 *.zip
+*.tar
+*.tar.gz
+
+# ---- Editors and operating systems ----
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini

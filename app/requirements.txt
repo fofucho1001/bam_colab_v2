@@ -6,3 +6,5 @@ pandas==2.3.3
 plotly==6.3.0
 openpyxl==3.1.5         # Excel uploads
 bcrypt==4.3.0           # password auth mode
+fastapi==0.118.0        # HTTPS API for scripts (api service)
+uvicorn==0.37.0

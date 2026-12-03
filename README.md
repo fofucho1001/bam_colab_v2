@@ -5,7 +5,7 @@ virtual machine on the European Open Science Cloud (EOSC).
 
 | URL | Who can use it | What it does |
 |---|---|---|
-| `https://<domain>/` | Anyone, no login | Browse, filter, plot, map and download every table and view |
+| `https://<domain>/` | Anyone, no login | Browse, filter, plot and download every table and view, and run custom functions (`app/lib/custom_functions.py`) |
 | `https://<domain>/write` | Admins only (login required) | Add rows by typing them in, uploading CSV/Excel/JSON, or running Python scripts. Every write is recorded in an audit log |
 
 ```
@@ -16,7 +16,7 @@ Internet ─443─▶ proxy (Caddy: automatic HTTPS) ─▶ app (Streamlit) ─�
 ## Repository layout
 
 ```
-docker-compose.yml        3 services: db, app, proxy
+docker-compose.yml        4 services: db, app, api, proxy
 .env.example              all configuration (copy to .env)
 db/init/01-schema.sql     ← YOUR SCHEMA FILE (example included)
 db/init/02-roles.sh       least-privilege roles + audit.write_log
@@ -26,7 +26,10 @@ app/streamlit_app.py      routing: / → read, /write → write
 app/views/read.py         public page
 app/views/write.py        admin page
 app/lib/                  db access, validation/ingest, auth
-app/scripts/ingest.py     CLI bulk loader
+app/scripts/ingest.py     CLI bulk loader for any table
+app/scripts/ingest_cv.py  CLI loader for two-column (V, A) CV files (run on the VM)
+app/api/main.py           HTTPS API for data-loading scripts (served at /api/)
+client/portal_client.py   script/library to load data from your own computer
 ```
 
 ## Using your own schema
@@ -93,7 +96,7 @@ Other options considered:
   * The write page and scripts connect as `app_writer`: SELECT/INSERT/UPDATE, no DDL, no DELETE.
   * The owner/superuser is never used by the app.
 * **Network:** the database is on an `internal` Docker network and is unreachable from the internet. Only
-  Caddy publishes ports, and it serves HTTPS only, with HSTS.
+  Caddy publishes ports, and it serves HTTPS only, with HSTS. Scripts load data through the `/api/` routes.
 * **Writes:**
   * Every insert runs in a single transaction: either all rows go in or none do.
   * Rows are validated before insert: unknown columns are rejected and required columns must be filled.
@@ -115,12 +118,47 @@ docker compose cp data.csv app:/tmp/data.csv
 docker compose exec app python scripts/ingest.py measurements /tmp/data.csv --on-conflict skip --actor alice
 ```
 
-From your own code, use `lib.ingest.insert_dataframe(make_engine("writer"), "table", df, actor=..., method="script")`.
-To run it from a laptop, uncomment the `127.0.0.1:5432` port for `db` and open an SSH tunnel:
+Two-column CV files (potential in V, current in A, in the order measured) get a new `data_file_id` and
+their `point_index` automatically:
 
 ```bash
-ssh -L 5432:127.0.0.1:5432 user@vm
+docker compose cp run1.csv app:/tmp/run1.csv
 ```
+
+```bash
+docker compose exec app python scripts/ingest_cv.py /tmp/run1.csv --actor alice
+```
+
+Use the printed `data_file_id` when you create the measurement in the `measurements` table.
+
+From your own code, use `lib.ingest.insert_dataframe(make_engine("writer"), "table", df, actor=..., method="script")`.
+
+### From your own computer (HTTPS API)
+
+The database stays closed. A small `api` service answers at `https://<domain>/api/`, applies the **same
+administrator check as the write page** (`AUTH_MODE`), and writes through the same validated, all-or-nothing,
+audited code. `client/portal_client.py` needs only Python's standard library:
+
+```bash
+export PORTAL_URL=https://<domain>  PORTAL_USER=alice    # the password is asked for
+python client/portal_client.py cv data/*.csv                 # two-column (V, A) files, new data_file_id each
+python client/portal_client.py table samples samples.csv --on-conflict skip
+```
+
+```python
+from portal_client import Portal
+portal = Portal("https://<domain>", user="alice", password="...")
+print(portal.upload_cv_file("run1.csv"))                     # {"data_file_id": 7, "n_points": 1200, ...}
+portal.insert_rows("samples", df)                            # DataFrame, list of dicts or CSV/JSON path
+```
+
+* **Password mode:** the API accepts the same usernames and passwords as `ADMIN_USERS`.
+* **OIDC mode:** send an access token from your provider (`PORTAL_TOKEN`). The API verifies it at the provider
+  and applies `ADMIN_EMAILS` / `ADMIN_ENTITLEMENTS`; rights are re-checked at least once a minute.
+* **Protection:** HTTPS only (the client refuses plain `http://` except for localhost), 5 failed logins per
+  address and 15 minutes, uploads limited to `API_MAX_MB` (default 50), and every call is logged with method `api`.
+* **Endpoints:** `POST /api/cv-files?filename=run1.csv` (file as body), `POST /api/tables/<table>?on_conflict=skip`
+  (CSV or JSON list as body), `GET /api/health`.
 
 ## Operations
 

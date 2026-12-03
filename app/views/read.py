@@ -1,4 +1,4 @@
-"""Public read page: browse, filter, plot and download any table or view."""
+"""Public read page: browse, filter, plot, process and download any table or view."""
 from __future__ import annotations
 
 import datetime as dt
@@ -9,6 +9,7 @@ import plotly.express as px
 import sqlalchemy as sa
 import streamlit as st
 
+from lib.custom_functions import FUNCTIONS
 from lib.db import column_kind, list_relations, make_engine, reflect
 
 ROW_LIMIT = int(os.environ.get("READ_ROW_LIMIT", 50000))
@@ -63,7 +64,9 @@ def query(name: str, filters: tuple, limit: int) -> tuple[pd.DataFrame, int]:
     t, conds = table(name), where_clauses(name, filters)
     with engine().connect() as conn:
         total = conn.execute(sa.select(sa.func.count()).select_from(t).where(*conds)).scalar_one()
-        df = pd.read_sql(sa.select(t).where(*conds).limit(limit), conn)
+        # ordered by primary key (views have none), so e.g. CV points keep their order
+        rows = sa.select(t).where(*conds).order_by(*t.primary_key.columns).limit(limit)
+        df = pd.read_sql(rows, conn)
     return df, total
 
 
@@ -151,6 +154,36 @@ def plot_tab(df: pd.DataFrame):
     st.plotly_chart(fig, use_container_width=True)
 
 
+def functions_tab(df: pd.DataFrame, total: int, name: str):
+    if df.empty:
+        st.info("No data selected.")
+        return
+    label = st.selectbox("Function", list(FUNCTIONS), index=None,
+                         placeholder="Choose a function")
+    if not label:
+        return
+    func = FUNCTIONS[label]
+    if func.__doc__:
+        st.caption(func.__doc__)
+    if len(df) < total:
+        st.warning(f"Only {len(df):,} of {total:,} matching rows are used. "
+                   "Increase 'Max rows' or narrow the filters.")
+    try:
+        result = func(df.copy())
+    except ValueError as e:
+        st.error(str(e))
+        return
+    except Exception as e:  # a faulty function must not break the rest of the page
+        st.error(f"'{label}' failed: {type(e).__name__}: {e}")
+        return
+    if isinstance(result, pd.DataFrame):
+        st.dataframe(result, use_container_width=True, hide_index=True)
+        st.download_button("Download result (CSV)", result.to_csv(index=False).encode(),
+                           f"{name}_result.csv", "text/csv", icon=":material/download:")
+    else:
+        st.plotly_chart(result, use_container_width=True)
+
+
 # ---------------------------------------------------------------- page
 st.title(os.environ.get("APP_TITLE", "EOSC Data Portal"))
 
@@ -173,7 +206,8 @@ with st.expander("Filters", expanded=False, icon=":material/filter_alt:"):
 df, total = query(name, filters, int(limit))
 st.caption(f"Showing **{len(df):,}** of **{total:,}** matching rows")
 
-tab_table, tab_plot, tab_map, tab_schema = st.tabs(["Table", "Plot", "Map", "Columns"])
+tab_table, tab_plot, tab_custom, tab_schema = st.tabs(
+    ["Table", "Plot", "Custom Functions", "Columns"])
 with tab_table:
     st.dataframe(df, use_container_width=True, hide_index=True, height=520)
     c1, c2 = st.columns(2)
@@ -183,13 +217,8 @@ with tab_table:
                        f"{name}.json", "application/json", icon=":material/download:")
 with tab_plot:
     plot_tab(df)
-with tab_map:
-    lat = next((c for c in df.columns if c.lower() in ("lat", "latitude")), None)
-    lon = next((c for c in df.columns if c.lower() in ("lon", "lng", "longitude")), None)
-    if lat and lon:
-        st.map(df.dropna(subset=[lat, lon]), latitude=lat, longitude=lon)
-    else:
-        st.info("This dataset has no latitude/longitude columns.")
+with tab_custom:
+    functions_tab(df, total, name)
 with tab_schema:
     st.dataframe(pd.DataFrame([{"column": c.name, "type": str(c.type), "nullable": c.nullable,
                                 "description": c.comment or ""} for c in table(name).c]),

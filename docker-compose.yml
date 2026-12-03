@@ -2,6 +2,8 @@
 #
 #   Internet ──443──> proxy (Caddy, auto TLS) ──> app (Streamlit :8501) ──> db (PostgreSQL)
 #
+#   Internet ──443──> proxy ──/api/*──> api (FastAPI :8000, for data-loading scripts) ──> db
+#
 # Only the proxy publishes ports. The database lives on an internal network.
 
 name: eosc-data-portal
@@ -21,10 +23,7 @@ services:
       - pgdata:/var/lib/postgresql/data
       # Executed in alphabetical order ONLY when the data volume is empty (first start).
       - ./db/init:/docker-entrypoint-initdb.d:ro
-    # Uncomment to let admins run Python scripts from their own machine through
-    # an SSH tunnel (ssh -L 5432:127.0.0.1:5432 user@vm). Never bind to 0.0.0.0.
-    # ports:
-    #   - "127.0.0.1:5432:5432"
+    # No ports are published: scripts load data through the HTTPS API (service "api") instead.
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 10s
@@ -61,10 +60,42 @@ services:
       - "8501"
     networks: [backend, frontend]
 
+  # HTTPS API so that local Python scripts can load data without opening the database.
+  # Same image as "app"; only administrators can write (AUTH_MODE rules, like the write page).
+  api:
+    build: ./app
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    entrypoint: ["uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8000",
+                 "--no-server-header"]
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_NAME: ${POSTGRES_DB}
+      DB_SCHEMA: ${DB_SCHEMA:-public}
+      APP_WRITER_PASSWORD: ${APP_WRITER_PASSWORD}   # the API never needs the reader role
+      API_MAX_MB: ${API_MAX_MB:-50}
+      AUTH_MODE: ${AUTH_MODE:-oidc}
+      OIDC_METADATA_URL: ${OIDC_METADATA_URL:-}
+      ADMIN_EMAILS: ${ADMIN_EMAILS:-}
+      ADMIN_ENTITLEMENTS: ${ADMIN_ENTITLEMENTS:-}
+      ADMIN_USERS: ${ADMIN_USERS:-}
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+    expose:
+      - "8000"
+    networks: [backend, frontend]
+
   proxy:
     image: caddy:2-alpine
     restart: unless-stopped
-    depends_on: [app]
+    depends_on: [app, api]
     environment:
       DOMAIN: ${DOMAIN}
     ports:
